@@ -6,8 +6,9 @@ BUILD_DIR="${APPLE_FEISHU_BUILD_DIR:-$ROOT_DIR/build}"
 APP_PATH="$BUILD_DIR/Apple日历同步到飞书.app"
 ARCHS="${APPLE_FEISHU_ARCHS:-$(uname -m)}"
 
-mkdir -p "$APP_PATH/Contents/MacOS" "$BUILD_DIR/objects"
+mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" "$BUILD_DIR/objects"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_PATH/Contents/Info.plist"
+cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
 /usr/bin/plutil -lint "$APP_PATH/Contents/Info.plist"
 BINARIES=()
 for ARCH in $ARCHS; do

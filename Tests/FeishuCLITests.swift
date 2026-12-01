@@ -31,6 +31,30 @@ struct FeishuCLITests {
         }
         let plain = try FeishuCLI.decode(stdout: object(missing), stderr: Data(), exitCode: 0)
         expect(plain["identities"] != nil, "plain auth JSON works without API ok envelope")
+        let parameterFailure: [String: Any] = ["ok": false, "error": [
+            "code": 190014, "message": "invalid request parameters",
+            "details": ["field_violations": [
+                ["field": "start_time.timezone", "description": "invalid timezone"]
+            ]]
+        ]]
+        expectError("Feishu parameter errors include the failing field and reason", matching: {
+            $0.localizedDescription.contains("190014")
+                && $0.localizedDescription.contains("start_time.timezone：invalid timezone")
+        }) {
+            _ = try FeishuCLI.decode(stdout: Data("warning".utf8), stderr: object(parameterFailure), exitCode: 1)
+        }
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        let appleFixedOffset = TimeZone(identifier: "GMT+0800")!
+        expect(FeishuEventTime.timestamp(time, zone: appleFixedOffset) == [
+            "timestamp": "1700000000", "timezone": "Etc/GMT-8"
+        ], "Apple fixed UTC+8 uses an IANA identifier and the same timestamp")
+        expect(FeishuEventTime.timestamp(time, zone: TimeZone(secondsFromGMT: -18_000)!)["timezone"] == "Etc/GMT+5",
+            "negative fixed UTC offsets use IANA's reversed sign")
+        expect(FeishuEventTime.timestamp(time, zone: TimeZone(secondsFromGMT: 19_800)!) == [
+            "timestamp": "1700000000", "timezone": "UTC"
+        ], "fractional fixed offsets keep the same timestamp in UTC")
+        expect(FeishuEventTime.timestamp(time, zone: TimeZone(identifier: "America/New_York")!)["timezone"] == "America/New_York",
+            "named zones retain their regional daylight saving rules")
         expectError("invalid auth links rejected", matching: { !$0.needsAuthorization }) {
             _ = try FeishuAuthorization(["device_code": "test", "verification_url": "file:///tmp/test"])
         }

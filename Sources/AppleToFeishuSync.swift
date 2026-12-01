@@ -55,8 +55,8 @@ private final class EventSnapshot {
             result["end_time"] = ["date": dateOnly(max(endInclusive, eventStart), zone: zone), "timezone": "UTC"]
         } else {
             let zone = event.timeZone ?? .current
-            result["start_time"] = ["timestamp": String(Int(eventStart.timeIntervalSince1970)), "timezone": zone.identifier]
-            result["end_time"] = ["timestamp": String(Int(eventEnd.timeIntervalSince1970)), "timezone": zone.identifier]
+            result["start_time"] = FeishuEventTime.timestamp(eventStart, zone: zone)
+            result["end_time"] = FeishuEventTime.timestamp(eventEnd, zone: zone)
         }
 
         if let notes = event.notes, !notes.isEmpty { result["description"] = notes }
@@ -115,8 +115,9 @@ private final class SyncViewController: NSViewController {
     private var authorizationPanel: NSPanel?
     private var authorizationURL: URL?
     private var activeBatch: SyncBatch<PreviewItem>?
-    private let connectionLabel = NSTextField(labelWithString: "正在检查飞书连接…")
-    private let connectButton = NSButton(title: "连接／重新授权飞书", target: nil, action: nil)
+    private let connectionLabel = NSTextField(labelWithString: "正在检查连接…")
+    private let connectionIcon = NSImageView()
+    private let connectButton = NSButton(title: "连接飞书", target: nil, action: nil)
     private let selectAllButton = NSButton(title: "全选", target: nil, action: nil)
     private let selectNoneButton = NSButton(title: "全不选", target: nil, action: nil)
     private let eventStore = EKEventStore()
@@ -137,19 +138,47 @@ private final class SyncViewController: NSViewController {
 
     override func loadView() {
         view = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 730))
-        let title = NSTextField(labelWithString: "Apple 日历 → 飞书手动同步")
+        let title = NSTextField(labelWithString: "Apple 日历同步到飞书")
         title.font = .systemFont(ofSize: 22, weight: .semibold)
-        let subtitle = NSTextField(wrappingLabelWithString: "每次由你选择范围、预览变化并确认。同步到飞书主日历的日程会标记为忙碌。")
+        let subtitle = NSTextField(wrappingLabelWithString: "选择同步范围，预览并确认后，日程将在飞书中标记为忙碌。")
         subtitle.textColor = .secondaryLabelColor
+        let titleStack = NSStackView(views: [title, subtitle])
+        titleStack.orientation = .vertical
+        titleStack.alignment = .leading
+        titleStack.spacing = 3
+        let appIcon = NSImageView(image: NSApp.applicationIconImage)
+        appIcon.imageScaling = .scaleProportionallyUpOrDown
+        appIcon.setAccessibilityElement(false)
+        let header = NSStackView(views: [appIcon, titleStack])
+        header.spacing = 10
+        header.alignment = .centerY
 
         connectButton.target = self
         connectButton.action = #selector(connectFeishu)
+        connectButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let destinationLabel = NSTextField(labelWithString: "飞书主日历")
+        destinationLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        connectionLabel.font = .systemFont(ofSize: 12)
         connectionLabel.textColor = .secondaryLabelColor
         connectionLabel.lineBreakMode = .byTruncatingTail
-        let connectionRow = NSStackView(views: [connectButton, connectionLabel])
+        connectionIcon.setAccessibilityElement(false)
+        let connectionStatus = NSStackView(views: [connectionIcon, connectionLabel])
+        connectionStatus.spacing = 5
+        connectionStatus.alignment = .centerY
+        let destination = NSStackView(views: [destinationLabel, connectionStatus])
+        destination.orientation = .vertical
+        destination.alignment = .leading
+        destination.spacing = 3
+        let connectionSpacer = NSView()
+        connectionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let connectionRow = NSStackView(views: [destination, connectionSpacer, connectButton])
         connectionRow.orientation = .horizontal
         connectionRow.spacing = 12
         connectionRow.alignment = .centerY
+        connectionRow.edgeInsets = NSEdgeInsets(top: 5, left: 0, bottom: 5, right: 0)
+        showConnectionStatus("正在检查连接…")
+        let separator = NSBox()
+        separator.boxType = .separator
 
         configure(startPicker)
         configure(endPicker)
@@ -237,7 +266,7 @@ private final class SyncViewController: NSViewController {
         statusLabel.lineBreakMode = .byTruncatingTail
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let main = NSStackView(views: [title, subtitle, connectionRow, dateRow, calendarHeader, calendarScroll, selectionRow, options, previewHeader, previewScroll, bottom])
+        let main = NSStackView(views: [header, connectionRow, separator, dateRow, calendarHeader, calendarScroll, selectionRow, options, previewHeader, previewScroll, bottom])
         main.orientation = .vertical
         main.alignment = .leading
         main.spacing = 10
@@ -248,7 +277,13 @@ private final class SyncViewController: NSViewController {
             main.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -22),
             main.topAnchor.constraint(equalTo: view.topAnchor, constant: 20),
             main.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -18),
-            subtitle.widthAnchor.constraint(equalTo: main.widthAnchor),
+            appIcon.widthAnchor.constraint(equalToConstant: 52),
+            appIcon.heightAnchor.constraint(equalToConstant: 52),
+            header.widthAnchor.constraint(equalTo: main.widthAnchor),
+            connectionIcon.widthAnchor.constraint(equalToConstant: 12),
+            connectionIcon.heightAnchor.constraint(equalToConstant: 12),
+            connectionRow.widthAnchor.constraint(equalTo: main.widthAnchor),
+            separator.widthAnchor.constraint(equalTo: main.widthAnchor),
             calendarScroll.widthAnchor.constraint(equalTo: main.widthAnchor),
             calendarScroll.heightAnchor.constraint(equalToConstant: 145),
             previewScroll.widthAnchor.constraint(equalTo: main.widthAnchor),
@@ -338,16 +373,30 @@ private final class SyncViewController: NSViewController {
                 self.setBusy(false)
                 switch result {
                 case .success(let identity): self.displayIdentity(identity)
-                case .failure: self.connectionLabel.stringValue = "飞书连接不可用，请点击连接按钮"
+                case .failure(let error):
+                    self.showConnectionStatus("连接不可用")
+                    self.connectionLabel.toolTip = error.localizedDescription
                 }
             }
         }
     }
 
     private func displayIdentity(_ identity: FeishuIdentity) {
-        connectionLabel.stringValue = identity.isReady
-            ? "飞书已连接" + (identity.name.map { "：\($0)" } ?? "")
-            : "尚未连接或授权已失效"
+        showConnectionStatus(
+            identity.isReady ? "已连接" + (identity.name.map { " · \($0)" } ?? "") : "未连接或授权已失效",
+            connected: identity.isReady
+        )
+    }
+
+    private func showConnectionStatus(_ text: String, connected: Bool = false) {
+        connectionLabel.stringValue = text
+        connectionLabel.toolTip = text
+        connectionIcon.image = NSImage(
+            systemSymbolName: connected ? "checkmark.circle.fill" : "circle",
+            accessibilityDescription: nil
+        )
+        connectionIcon.contentTintColor = connected ? .systemGreen : .secondaryLabelColor
+        connectButton.title = connected ? "重新授权" : "连接飞书"
     }
 
     @objc private func connectFeishu() {
@@ -359,7 +408,7 @@ private final class SyncViewController: NSViewController {
         let cancellation = CLICancellation()
         authorizationCancellation = cancellation
         setBusy(true)
-        connectionLabel.stringValue = "正在获取飞书授权链接…"
+        showConnectionStatus("正在获取授权链接…")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             do {
@@ -418,7 +467,7 @@ private final class SyncViewController: NSViewController {
             qr.widthAnchor.constraint(equalToConstant: 224), qr.heightAnchor.constraint(equalToConstant: 224)
         ])
         authorizationPanel = panel
-        connectionLabel.stringValue = "等待飞书扫码或网页授权…"
+        showConnectionStatus("等待扫码或网页授权…")
         view.window?.beginSheet(panel)
         openAuthorizationPage()
     }
@@ -430,7 +479,7 @@ private final class SyncViewController: NSViewController {
     @objc private func cancelAuthorization() {
         guard let cancellation = authorizationCancellation else { return }
         cancellation.cancel()
-        connectionLabel.stringValue = "正在取消授权…"
+        showConnectionStatus("正在取消授权…")
     }
 
     func stopRunningCommands() {
@@ -457,16 +506,16 @@ private final class SyncViewController: NSViewController {
                 continueSync(batch)
             } else {
                 setBusy(false)
-                statusLabel.stringValue = "授权成功，可以继续同步"
             }
         case .failure(let error):
-            connectionLabel.stringValue = "未完成授权，请重新连接"
+            showConnectionStatus("未完成授权")
             if activeBatch != nil {
                 stopBatch("同步已暂停", error.localizedDescription + "\n已完成的日程已保存；重新连接后，请预览并确认剩余项目。")
             } else {
                 setBusy(false)
                 showAlert("未完成飞书授权", error.localizedDescription)
             }
+            checkConnection()
         }
     }
 
@@ -579,7 +628,7 @@ private final class SyncViewController: NSViewController {
             })
             DispatchQueue.main.async {
                 if !finished {
-                    self.connectionLabel.stringValue = "飞书授权已失效"
+                    self.showConnectionStatus("授权已失效")
                     if batch.attemptedAuthorization {
                         self.stopBatch("同步已暂停", "重新授权后仍无法操作日历。请检查飞书应用权限，再预览并确认剩余项目。")
                     } else {

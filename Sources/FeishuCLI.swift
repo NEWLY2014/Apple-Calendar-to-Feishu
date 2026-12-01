@@ -155,8 +155,10 @@ final class FeishuCLI {
     }
 
     static func decode(stdout: Data, stderr: Data, exitCode: Int32) throws -> [String: Any] {
-        let data = stdout.isEmpty ? stderr : stdout
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let object = [stdout, stderr].lazy.compactMap { data in
+            try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }.first
+        guard let object else {
             // Do not echo raw auth output: it can contain temporary credentials.
             throw CLIError.failed("飞书 CLI 未返回有效结果（退出代码 \(exitCode)）。请检查网络、CLI 版本及应用配置。")
         }
@@ -170,10 +172,33 @@ final class FeishuCLI {
                 || lower.contains("need_user_authorization") {
                 throw CLIError.authorizationRequired(message)
             }
+            if code == 190014 || code == 190002 {
+                throw CLIError.failed(parameterError(error, message: message, code: code))
+            }
             throw CLIError.failed(message)
         }
         // Auth management commands return plain objects, API calls use {ok,data}.
         return object
+    }
+
+    private static func parameterError(_ error: [String: Any], message: String, code: Int?) -> String {
+        let details = error["details"] as? [String: Any] ?? [:]
+        let entries = (error["field_violations"] as? [[String: Any]] ?? [])
+            + (details["field_violations"] as? [[String: Any]] ?? [])
+            + (error["details"] as? [[String: Any]] ?? details["details"] as? [[String: Any]] ?? [])
+        let reasons = entries.prefix(4).compactMap { entry -> String? in
+            if let field = entry["field"] as? String {
+                let description = entry["description"] as? String ?? "参数无效"
+                return "\(field)：\(description)"
+            }
+            if let key = entry["key"] as? String, let value = entry["value"] as? String {
+                return "\(key)：\(value)"
+            }
+            return nil
+        }
+        let heading = "飞书拒绝了日程参数（\(code ?? 0)）"
+        let explanation = reasons.isEmpty ? message : reasons.joined(separator: "；")
+        return "\(heading)\n\(explanation.prefix(400))"
     }
 }
 

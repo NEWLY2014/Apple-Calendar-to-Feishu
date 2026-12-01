@@ -15,9 +15,9 @@
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/NEWLY2014/Apple-Calendar-to-Feishu/releases/latest) 下载 DMG 或 ZIP。安装包为通用版本，支持 Apple 芯片与 Intel Mac，macOS 14 起可用，无需自行编译。
+从 [GitHub Releases](https://github.com/NEWLY2014/Apple-Calendar-to-Feishu/releases/latest) 下载通用 ZIP。安装包为通用版本，支持 Apple 芯片与 Intel Mac，macOS 14 起可用，无需自行编译。
 
-打开 DMG 后把应用拖入 Applications。首次打开的系统提示与飞书 CLI 配置步骤见 [安装说明](docs/安装说明.md)。应用依赖单独安装并授权的 `lark-cli`；当前发布包使用临时签名，尚未进行 Apple 公证。
+解压 ZIP 后把应用拖入 Applications。首次打开的系统提示与飞书 CLI 配置步骤见 [安装说明](docs/安装说明.md)。应用依赖单独安装并授权的 `lark-cli`；当前发布包使用临时签名，尚未进行 Apple 公证。
 
 ## 运行要求
 
@@ -26,7 +26,7 @@
 - 安装并配置飞书官方 [lark-cli](https://github.com/larksuite/cli)，完成用户身份授权，并授予创建、修改和删除日历日程所需的权限。
 - 应用在 `/opt/homebrew/bin/lark-cli` 或 `/usr/local/bin/lark-cli` 查找 CLI。若安装在其他位置，需调整 `Sources/FeishuCLI.swift` 中的 CLI 查找路径。
 
-可先在终端执行 `lark-cli auth status` 检查授权，并用 `lark-cli calendar events create --help` 检查所安装版本的日历命令接口。也可直接在应用中点击“连接／重新授权飞书”完成用户授权；初次安装 CLI 及配置飞书应用仍需按官方说明进行。应用不会内置你的飞书应用凭据。
+可先在终端执行 `lark-cli auth status` 检查授权，并用 `lark-cli calendar events create --help` 检查所安装版本的日历命令接口。也可直接在应用中在“飞书主日历”区域点击“连接飞书”或“重新授权”完成用户授权；初次安装 CLI 及配置飞书应用仍需按官方说明进行。应用不会内置你的飞书应用凭据。
 
 ## 构建
 
@@ -54,7 +54,7 @@ APPLE_FEISHU_BUILD_DIR="${TMPDIR:-/tmp}/apple-feishu-build" ./scripts/build.sh
 
 ## 使用
 
-1. 打开应用，允许访问 Apple 日历，点击“连接／重新授权飞书”完成授权。
+1. 打开应用，允许访问 Apple 日历，在“飞书主日历”区域点击“连接飞书”或“重新授权”完成授权。
 2. 选择开始日期、结束日期和需要同步的来源日历。默认日期范围为当天至一个月后。
 3. 按需调整私密、全天日程及删除同步选项。
 4. 点击“预览变化”，检查待处理日程。
@@ -74,7 +74,8 @@ APPLE_FEISHU_BUILD_DIR="${TMPDIR:-/tmp}/apple-feishu-build" ./scripts/build.sh
 Sources/AppleToFeishuSync.swift   应用界面、EventKit 读取、同步与状态保存
 Sources/FeishuCLI.swift           CLI 调用、授权流程、同步断点与继续处理
 Tests/                           授权及断点继续处理测试（不访问真实日历）
-Resources/Info.plist             应用标识与日历权限说明
+Sources/FeishuEventTime.swift     飞书日程时间与时区转换
+Resources/                        应用图标、应用标识与日历权限说明
 scripts/build.sh                 编译与本地临时签名
 scripts/release.sh               构建通用版并生成 DMG、ZIP 和校验文件
 docs/安装说明.md                下载、安装与飞书连接说明
