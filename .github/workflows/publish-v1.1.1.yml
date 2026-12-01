@@ -1,0 +1,43 @@
+name: Publish v1.1.1
+on:
+  push:
+    branches: ['release/v1.1.1']
+    paths: ['.github/workflows/publish-v1.1.1.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Publish the verified universal build
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=Apple-Calendar-to-Feishu-1.1.1-universal.zip
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/62f12f93f1ecb2e01e94b2b63de86b3884cda123" --jq .content | base64 --decode > "$zip"
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/54ea44991e8072465e0020d5f042a9dbd2158536" --jq .content | base64 --decode > INSTALL.md
+          printf '%s  %s\n' 'd1181b5402f25f484417c7dedc50d66ba904f083090496f76c296f94e5a975fb' "$zip" '36c7c040f7b4976738809a86e89fbe4ed6a28c40a657e034fd00a6bd47bb877b' INSTALL.md > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          unzip -tq "$zip"
+          cat > release-notes.md <<'NOTES'
+          ### 更新内容
+
+          - 兼容 Apple 日历使用的固定 UTC 偏移时区，保留日程原定时间。
+          - 飞书拒绝日程参数时，显示错误码及接口返回的具体原因。
+          - 加入 macOS 应用图标，将连接状态和授权按钮集中到窗口顶部的「飞书主日历」区域。
+
+          ### 安装
+
+          下载并解压通用 ZIP。退出旧版后，将新应用拖入「应用程序」并替换旧版。同步映射保存在本机，更新后可继续使用。
+
+          支持 macOS 14 及更新版本，适用于 Apple 芯片和 Intel Mac。仍需安装并配置飞书官方 `lark-cli`。应用使用临时签名，尚未经过 Apple 公证。
+          NOTES
+          gh release create v1.1.1 "$zip" INSTALL.md SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target cc589ee4f51f3e487fa816f7de4ecb3ad6acd79d \
+            --title 'Apple 日历同步到飞书 v1.1.1' --notes-file release-notes.md --latest
