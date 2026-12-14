@@ -17,18 +17,16 @@ private struct SyncRecord: Codable {
 
 private final class EventSnapshot {
     let event: EKEvent
-    let sourceKey: String
+    let identity: AppleKey
+    var sourceKey: String { identity.key }
     let payload: [String: Any]
     let fingerprint: String
 
     init(event: EKEvent, privateVisibility: Bool) {
         self.event = event
         let occurrence = event.occurrenceDate ?? event.startDate ?? Date()
-        sourceKey = [
-            event.calendar.calendarIdentifier,
-            event.calendarItemIdentifier,
-            String(Int(occurrence.timeIntervalSince1970))
-        ].joined(separator: "|")
+        identity = AppleKey(calendar: event.calendar.calendarIdentifier, item: event.calendarItemIdentifier,
+                            occurrence: occurrence, recurring: event.hasRecurrenceRules || event.isDetached)
         payload = EventSnapshot.makePayload(event: event, privateVisibility: privateVisibility)
         let data = try! JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         fingerprint = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -76,7 +74,7 @@ private final class EventSnapshot {
 }
 
 private enum SyncAction {
-    case create, update, unchanged, delete, keepDeleted
+    case create, update, unchanged, delete, keepDeleted, ambiguous
 
     var label: String {
         switch self {
@@ -84,6 +82,7 @@ private enum SyncAction {
         case .update: return "更新"
         case .unchanged: return "无变化"
         case .delete: return "删除"
+        case .ambiguous: return "旧记录冲突，已跳过"
         case .keepDeleted: return "已删除（保留飞书）"
         }
     }
@@ -93,6 +92,8 @@ private struct PreviewItem {
     let action: SyncAction
     let snapshot: EventSnapshot?
     let record: SyncRecord?
+    var incoming: RemoteEvent? = nil
+    var removal: ImportRecord? = nil
 }
 
 private final class CalendarChoice {
@@ -125,12 +126,21 @@ private final class SyncViewController: NSViewController {
     private var previewItems: [PreviewItem] = []
     private var records: [String: SyncRecord] = [:]
 
+    private var mirror = Mirror()
+    private var mappingError: String?
+    private var previewSourceID: String?
+    private var previewOwner: String?
+    private var access = false
+    private let mode = NSSegmentedControl(labels: ["Apple → 飞书", "飞书 → Apple", "双向同步"], trackingMode: .selectOne, target: nil, action: nil)
+    private var imports: Bool { mode.selectedSegment != 0 }
+    private var exports: Bool { mode.selectedSegment != 1 }
+    private let invitations = NSButton(checkboxWithTitle: "包含收到的飞书邀请", target: nil, action: nil)
     private let startPicker = NSDatePicker()
     private let endPicker = NSDatePicker()
     private let calendarStack = NSStackView()
-    private let includeAllDay = NSButton(checkboxWithTitle: "同步全天日程（会占用整天）", target: nil, action: nil)
-    private let privateEvents = NSButton(checkboxWithTitle: "设为私密（同事仅看到忙碌）", target: nil, action: nil)
-    private let syncDeletions = NSButton(checkboxWithTitle: "同步删除 Apple 中已移除的日程", target: nil, action: nil)
+    private let includeAllDay = NSButton(checkboxWithTitle: "包含全天日程", target: nil, action: nil)
+    private let privateEvents = NSButton(checkboxWithTitle: "导出到飞书时设为私密", target: nil, action: nil)
+    private let syncDeletions = NSButton(checkboxWithTitle: "同步删除（仅限已映射的副本）", target: nil, action: nil)
     private let previewText = NSTextView()
     private let statusLabel = NSTextField(labelWithString: "正在请求 Apple 日历访问权限…")
     private let previewButton = NSButton(title: "预览变化", target: nil, action: nil)
@@ -138,9 +148,9 @@ private final class SyncViewController: NSViewController {
 
     override func loadView() {
         view = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 730))
-        let title = NSTextField(labelWithString: "Apple 日历同步到飞书")
+        let title = NSTextField(labelWithString: "Apple 日历与飞书")
         title.font = .systemFont(ofSize: 22, weight: .semibold)
-        let subtitle = NSTextField(wrappingLabelWithString: "选择同步范围，预览并确认后，日程将在飞书中标记为忙碌。")
+        let subtitle = NSTextField(wrappingLabelWithString: "在原日历编辑日程。飞书日程将存入 Apple 日历中的独立日历。")
         subtitle.textColor = .secondaryLabelColor
         let titleStack = NSStackView(views: [title, subtitle])
         titleStack.orientation = .vertical
@@ -194,7 +204,12 @@ private final class SyncViewController: NSViewController {
         dateRow.spacing = 10
         dateRow.alignment = .centerY
 
-        let calendarHeader = NSTextField(labelWithString: "来源日历")
+        mode.selectedSegment = 2
+        mode.target = self
+        mode.action = #selector(invalidatePreview)
+        let direction = NSStackView(views: [NSTextField(labelWithString: "同步方向"), mode])
+        direction.spacing = 12
+        let calendarHeader = NSTextField(labelWithString: "导出到飞书的 Apple 日历")
         calendarHeader.font = .systemFont(ofSize: 13, weight: .semibold)
         calendarStack.orientation = .vertical
         calendarStack.alignment = .leading
@@ -227,11 +242,13 @@ private final class SyncViewController: NSViewController {
         privateEvents.state = .on
         includeAllDay.state = .off
         syncDeletions.state = .off
-        for control in [includeAllDay, privateEvents, syncDeletions] {
+        for control in [includeAllDay, privateEvents, syncDeletions, invitations] {
             control.target = self
             control.action = #selector(invalidatePreview)
         }
-        let options = NSStackView(views: [privateEvents, includeAllDay, syncDeletions])
+        let optionRow = NSStackView(views: [privateEvents, invitations, includeAllDay])
+        optionRow.spacing = 16
+        let options = NSStackView(views: [optionRow, syncDeletions])
         options.orientation = .vertical
         options.alignment = .leading
         options.spacing = 5
@@ -266,7 +283,7 @@ private final class SyncViewController: NSViewController {
         statusLabel.lineBreakMode = .byTruncatingTail
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let main = NSStackView(views: [header, connectionRow, separator, dateRow, calendarHeader, calendarScroll, selectionRow, options, previewHeader, previewScroll, bottom])
+        let main = NSStackView(views: [header, connectionRow, separator, direction, dateRow, calendarHeader, calendarScroll, selectionRow, options, previewHeader, previewScroll, bottom])
         main.orientation = .vertical
         main.alignment = .leading
         main.spacing = 10
@@ -285,9 +302,9 @@ private final class SyncViewController: NSViewController {
             connectionRow.widthAnchor.constraint(equalTo: main.widthAnchor),
             separator.widthAnchor.constraint(equalTo: main.widthAnchor),
             calendarScroll.widthAnchor.constraint(equalTo: main.widthAnchor),
-            calendarScroll.heightAnchor.constraint(equalToConstant: 145),
+            calendarScroll.heightAnchor.constraint(equalToConstant: 120),
             previewScroll.widthAnchor.constraint(equalTo: main.widthAnchor),
-            previewScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 205),
+            previewScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 170),
             bottom.widthAnchor.constraint(equalTo: main.widthAnchor)
         ])
     }
@@ -323,7 +340,9 @@ private final class SyncViewController: NSViewController {
     }
 
     private func loadCalendars() {
+        access = true
         choices = eventStore.calendars(for: .event)
+            .filter { $0.calendarIdentifier != mirror.calendarID }
             .sorted { ($0.source.title, $0.title) < ($1.source.title, $1.title) }
             .map(CalendarChoice.init)
         calendarStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -334,7 +353,7 @@ private final class SyncViewController: NSViewController {
             calendarStack.addArrangedSubview($0.button)
         }
         statusLabel.stringValue = "找到 \(choices.count) 个 Apple 日历"
-        previewButton.isEnabled = !isBusy && !choices.isEmpty
+        refreshControls()
     }
 
     private func showCalendarAccessError(_ error: Error?) {
@@ -347,9 +366,21 @@ private final class SyncViewController: NSViewController {
 
     @objc private func invalidatePreview() {
         guard !isBusy else { return }
+        previewOwner = nil
+        refreshControls()
         previewItems = []
         syncButton.isEnabled = false
         previewText.string = "设置已变化，请重新点击“预览变化”。"
+    }
+
+    private func refreshControls() {
+        mode.isEnabled = !isBusy
+        invitations.isEnabled = !isBusy && imports
+        privateEvents.isEnabled = !isBusy && exports
+        selectAllButton.isEnabled = !isBusy && exports
+        selectNoneButton.isEnabled = !isBusy && exports
+        choices.forEach { $0.button.isEnabled = !isBusy && exports }
+        previewButton.isEnabled = !isBusy && access && (!exports || !choices.isEmpty)
     }
 
     private func setBusy(_ busy: Bool) {
@@ -359,7 +390,7 @@ private final class SyncViewController: NSViewController {
         }
         choices.forEach { $0.button.isEnabled = !busy }
         connectButton.isEnabled = !busy
-        previewButton.isEnabled = !busy && !choices.isEmpty
+        refreshControls()
         syncButton.isEnabled = !busy && previewItems.contains { [.create, .update, .delete].contains($0.action) }
     }
 
@@ -521,8 +552,12 @@ private final class SyncViewController: NSViewController {
 
     @objc private func buildPreview() {
         guard !isBusy else { return }
-        let selected = choices.filter { $0.button.state == .on }.map(\.calendar)
-        guard !selected.isEmpty else { showAlert("未选择日历", "请至少选择一个来源日历。"); return }
+        if let error = mappingError { showAlert("无法读取同步记录", error); return }
+        previewItems = []
+        previewOwner = nil
+        syncButton.isEnabled = false
+        let selected = choices.filter { $0.button.state == .on && $0.calendar.calendarIdentifier != mirror.calendarID }.map(\.calendar)
+        guard !exports || !selected.isEmpty else { showAlert("未选择日历", "请至少选择一个来源日历。"); return }
         let systemCalendar = Calendar.current
         let start = systemCalendar.startOfDay(for: startPicker.dateValue)
         let selectedEnd = systemCalendar.startOfDay(for: endPicker.dateValue)
@@ -531,18 +566,38 @@ private final class SyncViewController: NSViewController {
             return
         }
 
+        guard end <= systemCalendar.date(byAdding: .year, value: 4, to: start)! else {
+            showAlert("日期范围过长", "请分段预览，每次不超过四年。"); return
+        }
+        var items: [PreviewItem] = []
+        if exports { items = exportPreview(start: start, end: end, selected: selected) }
+        if imports {
+            fetchImports(start: start, end: end, outgoing: items)
+        } else {
+            previewItems = items
+            renderPreview()
+        }
+    }
+
+    private func exportPreview(start: Date, end: Date, selected: [EKCalendar]) -> [PreviewItem] {
+        let importedIDs = Set(mirror.events.values.map(\.localID))
         let predicate = eventStore.predicateForEvents(withStart: start, end: end, calendars: selected)
         let snapshots = eventStore.events(matching: predicate)
-            .filter { $0.status != .canceled }
+            .filter { $0.status != .canceled && $0.url?.scheme != "apple-feishu-sync" && !importedIDs.contains($0.calendarItemIdentifier) }
             .filter { includeAllDay.state == .on || !$0.isAllDay }
             .map { EventSnapshot(event: $0, privateVisibility: privateEvents.state == .on) }
             .sorted { ($0.event.startDate ?? .distantPast) < ($1.event.startDate ?? .distantPast) }
 
         var items: [PreviewItem] = []
-        let liveKeys = Set(snapshots.map(\.sourceKey))
+        var liveKeys = Set<String>()
+        let keys = Set(records.keys)
         for snapshot in snapshots {
-            if let record = records[snapshot.sourceKey] {
+            if let oldKey = snapshot.identity.match(in: keys), let record = records[oldKey] {
+                liveKeys.insert(oldKey)
                 items.append(PreviewItem(action: record.fingerprint == snapshot.fingerprint ? .unchanged : .update, snapshot: snapshot, record: record))
+            } else if !snapshot.identity.recurring && snapshot.identity.legacyCandidates(in: keys).count > 1 {
+                liveKeys.formUnion(snapshot.identity.legacyCandidates(in: keys))
+                items.append(PreviewItem(action: .ambiguous, snapshot: snapshot, record: nil))
             } else {
                 items.append(PreviewItem(action: .create, snapshot: snapshot, record: nil))
             }
@@ -552,27 +607,44 @@ private final class SyncViewController: NSViewController {
         let missing = records.values.filter {
             selectedIDs.contains($0.calendarIdentifier) &&
             $0.startEpoch < end.timeIntervalSince1970 && $0.endEpoch > start.timeIntervalSince1970 &&
-            !liveKeys.contains($0.sourceKey)
+            (includeAllDay.state == .on || !$0.isAllDay) &&
+            !liveKeys.contains($0.sourceKey) && !stillExists($0)
         }.sorted { $0.startEpoch < $1.startEpoch }
         items += missing.map { PreviewItem(action: syncDeletions.state == .on ? .delete : .keepDeleted, snapshot: nil, record: $0) }
-        previewItems = items
-        renderPreview()
+        return items
     }
 
-    private func renderPreview() {
+    private func stillExists(_ record: SyncRecord) -> Bool {
+        let prefix = record.calendarIdentifier + "|"
+        guard record.sourceKey.hasPrefix(prefix) else { return true }
+        let raw = String(record.sourceKey.dropFirst(prefix.count))
+        let identifier = raw.split(separator: "|").first.map(String.init) ?? raw
+        guard let event = eventStore.calendarItem(withIdentifier: identifier) as? EKEvent else { return false }
+        return !event.hasRecurrenceRules && !event.isDetached && event.status != .canceled
+    }
+
+    private func renderPreview(skipped: Int = 0) {
         let counts = Dictionary(grouping: previewItems, by: \.action.label).mapValues(\.count)
         var lines = ["新增 \(counts["新增", default: 0])　更新 \(counts["更新", default: 0])　无变化 \(counts["无变化", default: 0])　删除 \(counts["删除", default: 0])"]
+        if imports {
+            lines.append("飞书 → Apple  ·  " + destinationName + (skipped > 0 ? "  ·  已跳过 \(skipped) 项邀请或来源不明的日程" : ""))
+        }
         lines.append(String(repeating: "─", count: 64))
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         for item in previewItems {
-            if let snapshot = item.snapshot {
+            if let event = item.incoming {
+                let time = event.allDay ? String(formatter.string(from: event.start).prefix(10)) + " 全天" : formatter.string(from: event.start) + " – " + formatter.string(from: event.end)
+                lines.append("[飞书 → Apple · \(item.action.label)] \(time)　\(event.title)")
+            } else if let old = item.removal {
+                lines.append("[飞书 → Apple · 删除] \(formatter.string(from: old.start))　\(old.title)")
+            } else if let snapshot = item.snapshot {
                 let event = snapshot.event
                 let time = event.isAllDay ? "全天" : "\(formatter.string(from: event.startDate ?? Date())) – \(formatter.string(from: event.endDate ?? event.startDate ?? Date()))"
-                lines.append("[\(item.action.label)] \(time)　\(event.title ?? "无标题")　〈\(event.calendar.title)〉")
+                lines.append("[Apple → 飞书 · \(item.action.label)] \(time)　\(event.title ?? "无标题")　〈\(event.calendar.title)〉")
             } else if let record = item.record {
-                lines.append("[\(item.action.label)] \(formatter.string(from: Date(timeIntervalSince1970: record.startEpoch)))　\(record.title)　〈\(record.calendarTitle)〉")
+                lines.append("[Apple → 飞书 · \(item.action.label)] \(formatter.string(from: Date(timeIntervalSince1970: record.startEpoch)))　\(record.title)　〈\(record.calendarTitle)〉")
             }
         }
         if previewItems.isEmpty { lines.append("此范围内没有可同步的日程。") }
@@ -587,8 +659,11 @@ private final class SyncViewController: NSViewController {
         let updateCount = previewItems.filter { $0.action == .update }.count
         let deleteCount = previewItems.filter { $0.action == .delete }.count
         let alert = NSAlert()
-        alert.messageText = "确认同步到飞书主日历？"
-        alert.informativeText = "将新增 \(createCount) 项、更新 \(updateCount) 项、删除 \(deleteCount) 项。所有新增或更新日程都将占用忙闲。"
+        alert.messageText = "确认同步预览中的变化？"
+        alert.informativeText = "将新增 \(createCount) 项、更新 \(updateCount) 项、删除 \(deleteCount) 项。"
+        if previewItems.contains(where: { $0.incoming != nil || $0.removal != nil }) {
+            alert.informativeText += "\n写入位置：\(destinationName)。飞书日程以飞书端为准。"
+        }
         alert.addButton(withTitle: "开始同步")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -598,6 +673,7 @@ private final class SyncViewController: NSViewController {
     private func runSync() {
         let batch = SyncBatch(items: previewItems.filter { [.create, .update, .delete].contains($0.action) })
         guard !batch.items.isEmpty else { return }
+        batch.expectedOpenID = previewOwner ?? mirror.owner
         activeBatch = batch
         setBusy(true)
         statusLabel.stringValue = "正在检查飞书授权…"
@@ -605,7 +681,11 @@ private final class SyncViewController: NSViewController {
             guard let self else { return }
             do {
                 let identity = try self.cli.identity()
-                batch.expectedOpenID = identity.openID
+                if let expected = batch.expectedOpenID, let current = identity.openID, current != expected {
+                    throw CLIError.failed("飞书账号已变化，请切回原账号并重新预览。")
+                }
+                if identity.isReady { try batch.acceptIdentity(identity) }
+                else if batch.expectedOpenID == nil { batch.expectedOpenID = identity.openID }
                 DispatchQueue.main.async {
                     self.displayIdentity(identity)
                     if identity.isReady { self.continueSync(batch) }
@@ -622,7 +702,7 @@ private final class SyncViewController: NSViewController {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let finished = batch.run(perform: self.syncItem, title: {
-                $0.snapshot?.event.title ?? $0.record?.title ?? "未知日程"
+                $0.incoming?.title ?? $0.removal?.title ?? $0.snapshot?.event.title ?? $0.record?.title ?? "未知日程"
             }, progress: { index in
                 DispatchQueue.main.async { self.statusLabel.stringValue = "正在同步 \(index) / \(batch.items.count)…" }
             })
@@ -639,10 +719,12 @@ private final class SyncViewController: NSViewController {
                 }
                 self.activeBatch = nil
                 self.setBusy(false)
-                self.buildPreview()
+                self.invalidatePreview()
+                if self.imports { self.previewText.string = "同步已结束，点击“预览变化”重新核对。" }
+                else { self.buildPreview() }
                 self.statusLabel.stringValue = "同步完成：成功 \(batch.succeeded) 项，失败 \(batch.failures.count) 项"
                 if batch.failures.isEmpty {
-                    self.showAlert("同步完成", "已成功处理 \(batch.succeeded) 个飞书日程，并标记为忙碌。")
+                    self.showAlert("同步完成", "已成功处理 \(batch.succeeded) 个日程。")
                 } else {
                     self.showAlert("部分日程同步失败", batch.failures.prefix(8).joined(separator: "\n"))
                 }
@@ -653,12 +735,16 @@ private final class SyncViewController: NSViewController {
     private func stopBatch(_ title: String, _ message: String) {
         activeBatch = nil
         setBusy(false)
-        buildPreview()
+        invalidatePreview()
         statusLabel.stringValue = title
         showAlert(title, message)
     }
 
     private func syncItem(_ item: PreviewItem) throws {
+        if item.incoming != nil || item.removal != nil {
+            try DispatchQueue.main.sync { try self.writeImport(item) }
+            return
+        }
         switch item.action {
         case .create:
             guard let snapshot = item.snapshot else { return }
@@ -674,6 +760,7 @@ private final class SyncViewController: NSViewController {
                 "calendar", "events", "patch", "--as", "user", "--calendar-id", "primary",
                 "--event-id", old.feishuEventID, "--data", json(snapshot.payload), "--format", "json"
             ])
+            records.removeValue(forKey: old.sourceKey)
             records[snapshot.sourceKey] = record(for: snapshot, eventID: old.feishuEventID)
         case .delete:
             guard let old = item.record else { return }
@@ -716,8 +803,16 @@ private final class SyncViewController: NSViewController {
     }
 
     private func loadRecords() {
-        guard let data = try? Data(contentsOf: recordsURL), let values = try? JSONDecoder().decode([SyncRecord].self, from: data) else { return }
-        records = Dictionary(uniqueKeysWithValues: values.map { ($0.sourceKey, $0) })
+        do {
+            let decoder = JSONDecoder()
+            if FileManager.default.fileExists(atPath: recordsURL.path) {
+                let values = try decoder.decode([SyncRecord].self, from: Data(contentsOf: recordsURL))
+                records = Dictionary(values.map { ($0.sourceKey, $0) }, uniquingKeysWith: { _, last in last })
+            }
+            if FileManager.default.fileExists(atPath: mirrorURL.path) {
+                mirror = try decoder.decode(Mirror.self, from: Data(contentsOf: mirrorURL))
+            }
+        } catch { mappingError = error.localizedDescription }
     }
 
     private func saveRecords() throws {
@@ -739,7 +834,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
     func applicationDidFinishLaunching(_ notification: Notification) {
         window = NSWindow(contentViewController: SyncViewController())
-        window.title = "Apple 日历 → 飞书手动同步"
+        window.title = "Apple 日历与飞书 · 手动同步"
         window.setContentSize(NSSize(width: 760, height: 730))
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.center()
@@ -761,5 +856,155 @@ private enum AppleToFeishuApplication {
         application.setActivationPolicy(.regular)
         application.run()
         withExtendedLifetime(delegate) {}
+    }
+}
+
+private extension SyncViewController {
+    var mirrorURL: URL { recordsURL.deletingLastPathComponent().appendingPathComponent("imports.json") }
+
+    func saveMirror() throws {
+        try FileManager.default.createDirectory(at: mirrorURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(mirror).write(to: mirrorURL, options: .atomic)
+    }
+
+    var destination: EKCalendar? {
+        mirror.calendarID.flatMap { eventStore.calendar(withIdentifier: $0) }
+    }
+
+    var destinationSource: EKSource? {
+        eventStore.sources.first { $0.sourceType == .local } ??
+        eventStore.sources.first { $0.sourceType == .calDAV && $0.title.lowercased() == "icloud" }
+    }
+
+    var destinationName: String {
+        if let target = destination { return target.source.title + " / " + target.title }
+        return (destinationSource?.title ?? "无可用账户") + " / 飞书（新建独立日历）"
+    }
+
+    func fetchImports(start: Date, end: Date, outgoing: [PreviewItem]) {
+        if mirror.calendarID != nil && destination?.allowsContentModifications != true {
+            showAlert("无法写入原来的飞书日历", "请检查该日历是否存在、已启用并允许写入。")
+            return
+        }
+        guard destination != nil || destinationSource != nil else {
+            showAlert("没有可用的目标日历", "请启用本机或 iCloud 日历。")
+            return
+        }
+        previewSourceID = destination?.source.sourceIdentifier ?? destinationSource?.sourceIdentifier
+        let exported = Set(records.values.map(\.feishuEventID))
+        let invites = invitations.state == .on
+        let days = includeAllDay.state == .on
+        let deleting = syncDeletions.state == .on
+        let check = mirror.events.values.filter {
+            deleting && $0.start < end && $0.end > start && (days || !$0.allDay)
+        }.map(\.id)
+        let expected = mirror.owner
+        setBusy(true)
+        previewText.string = "正在读取飞书主日历…"
+        statusLabel.stringValue = "正在预览…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let identity = try self.cli.identity()
+                guard identity.isReady, let owner = identity.openID, !owner.isEmpty else {
+                    throw CLIError.failed("请先连接飞书或重新授权日历读取权限。")
+                }
+                guard expected == nil || expected == owner else { throw CLIError.failed("请切回原来同步的飞书账号。") }
+                let remote = try RemoteView.read(start: start, end: end, owner: owner, exported: exported,
+                                                 invitations: invites, allDay: days, check: check,
+                                                 call: { try self.cli.call($0) })
+                DispatchQueue.main.async {
+                    self.displayIdentity(identity)
+                    self.previewOwner = owner
+                    self.previewItems = outgoing
+                    for event in remote.events.values.sorted(by: { $0.start < $1.start }) {
+                        let local = self.localEvent(id: event.id, owner: owner, near: event)
+                        let action: SyncAction = local.map { self.matches($0, event) ? .unchanged : .update } ?? .create
+                        self.previewItems.append(PreviewItem(action: action, snapshot: nil, record: nil, incoming: event))
+                    }
+                    for id in check where remote.cancelled.contains(id) {
+                        guard let record = self.mirror.events[id], self.localEvent(id: id, owner: owner) != nil else { continue }
+                        self.previewItems.append(PreviewItem(action: .delete, snapshot: nil, record: nil, removal: record))
+                    }
+                    self.setBusy(false)
+                    self.renderPreview(skipped: remote.skipped)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.setBusy(false)
+                    self.previewText.string = error.localizedDescription
+                    self.statusLabel.stringValue = "飞书预览失败"
+                    self.showAlert("无法读取飞书日程", error.localizedDescription + "\n请检查飞书日历读取权限，或切换到 Apple → 飞书。")
+                }
+            }
+        }
+    }
+
+    func localEvent(id: String, owner: String, near event: RemoteEvent? = nil) -> EKEvent? {
+        guard let target = destination else { return nil }
+        let marker = RemoteEvent.marker(owner: owner, id: id)
+        let old = mirror.events[id]
+        if let old, let found = eventStore.calendarItem(withIdentifier: old.localID) as? EKEvent,
+           found.calendar.calendarIdentifier == target.calendarIdentifier, found.url == marker || found.url == nil { return found }
+        // Recover after a local identifier change or an interrupted mapping write.
+        for date in Set([old?.start, event?.start].compactMap({ $0 })) {
+            let query = eventStore.predicateForEvents(withStart: date.addingTimeInterval(-86400),
+                                                     end: date.addingTimeInterval(86400), calendars: [target])
+            if let found = eventStore.events(matching: query).first(where: { $0.url == marker }) { return found }
+        }
+        return nil
+    }
+
+    func matches(_ local: EKEvent, _ source: RemoteEvent) -> Bool {
+        local.title == source.title && local.startDate == source.start && local.endDate == source.end &&
+        local.isAllDay == source.allDay && (local.notes ?? "") == (source.notes ?? "") &&
+        (local.location ?? "") == (source.location ?? "") &&
+        (local.availability == .notSupported || (local.availability == .free) == source.free)
+    }
+
+    func writeImport(_ item: PreviewItem) throws {
+        guard let owner = previewOwner, mirror.owner == nil || mirror.owner == owner else {
+            throw CLIError.failed("飞书账号已变化，请重新预览。")
+        }
+        if mirror.calendarID == nil {
+            guard let source = destinationSource, source.sourceIdentifier == previewSourceID else { throw CLIError.failed("未找到本机或 iCloud 日历。") }
+            let calendar = EKCalendar(for: .event, eventStore: eventStore)
+            calendar.source = source
+            calendar.title = "飞书"
+            try eventStore.saveCalendar(calendar, commit: true)
+            mirror.calendarID = calendar.calendarIdentifier
+            mirror.owner = owner
+        }
+        guard let target = destination, target.allowsContentModifications else { throw CLIError.failed("飞书副本日历不可写。") }
+        try saveMirror()
+        if let old = item.removal {
+            guard let local = localEvent(id: old.id, owner: owner), local.calendarItemIdentifier == old.localID,
+                  local.url == RemoteEvent.marker(owner: owner, id: old.id),
+                  !local.hasRecurrenceRules else { throw CLIError.failed("本地日程已变化，请重新预览。") }
+            try eventStore.remove(local, span: .thisEvent, commit: true)
+            mirror.events.removeValue(forKey: old.id)
+        } else if let event = item.incoming {
+            let existing = localEvent(id: event.id, owner: owner, near: event)
+            guard (existing == nil) == (item.action == .create), existing?.hasRecurrenceRules != true else {
+                throw CLIError.failed("本地日程已变化，请重新预览。")
+            }
+            let local = existing ?? EKEvent(eventStore: eventStore)
+            local.calendar = target
+            local.title = event.title
+            local.isAllDay = event.allDay
+            local.timeZone = event.zone
+            local.startDate = event.start
+            local.endDate = event.end
+            local.notes = event.notes
+            local.location = event.location
+            local.url = RemoteEvent.marker(owner: owner, id: event.id)
+            if target.supportedEventAvailabilities.contains(event.free ? .free : .busy) {
+                local.availability = event.free ? .free : .busy
+            }
+            try eventStore.save(local, span: .thisEvent, commit: true)
+            mirror.events[event.id] = ImportRecord(id: event.id, localID: local.calendarItemIdentifier,
+                                                   start: event.start, end: event.end, allDay: event.allDay, title: event.title)
+        }
+        try saveMirror()
     }
 }

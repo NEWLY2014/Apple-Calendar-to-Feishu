@@ -1,6 +1,6 @@
 # Apple 日历同步到飞书
 
-一个原生 macOS 小工具，使用 Swift、AppKit 和 EventKit 读取 Apple 日历，通过飞书官方 `lark-cli` 将选定范围内的日程同步到飞书主日历。
+一个原生 macOS 小工具，使用 Swift、AppKit 和 EventKit 访问 Apple 日历，通过官方 `lark-cli` 与飞书主日历手动同步。
 
 ## 功能
 
@@ -11,7 +11,7 @@
 - 删除同步默认关闭；开启后，仅处理本工具记录中、位于所选日历和日期范围的缺失日程。
 - 保存本地同步映射与内容指纹，供后续同步识别已处理日程。
 
-本工具单向同步 Apple 日历到飞书，每次需手动运行，不在后台自动同步。Apple 中的重复日程会按所选范围内的单次实例处理。
+支持双向同步及两个单向模式，修改以来源端为准。飞书原生日程导入独立的「飞书」日历，收到的邀请可选。每次需要手动预览和确认，重复日程按单次实例处理。
 
 ## 下载与安装
 
@@ -23,7 +23,7 @@
 
 - macOS 14 或更新版本。
 - 仅从源码构建时需要 Xcode Command Line Tools（提供 `swiftc`、macOS SDK 和签名工具）。
-- 安装并配置飞书官方 [lark-cli](https://github.com/larksuite/cli)，完成用户身份授权，并授予创建、修改和删除日历日程所需的权限。
+- 安装并配置飞书官方 [lark-cli](https://github.com/larksuite/cli)，完成用户身份授权，并授予读取主日历、查询日程、创建、修改和删除日历日程所需的权限。
 - 应用在 `/opt/homebrew/bin/lark-cli` 或 `/usr/local/bin/lark-cli` 查找 CLI。若安装在其他位置，需调整 `Sources/FeishuCLI.swift` 中的 CLI 查找路径。
 
 可先在终端执行 `lark-cli auth status` 检查授权，并用 `lark-cli calendar events create --help` 检查所安装版本的日历命令接口。也可直接在应用中在“飞书主日历”区域点击“连接飞书”或“重新授权”完成用户授权；初次安装 CLI 及配置飞书应用仍需按官方说明进行。应用不会内置你的飞书应用凭据。
@@ -64,7 +64,7 @@ APPLE_FEISHU_BUILD_DIR="${TMPDIR:-/tmp}/apple-feishu-build" ./scripts/build.sh
 
 ## 本地数据与凭据
 
-同步映射保存在 `~/Library/Application Support/AppleToFeishuManualSync/mappings.json`，其中包含来源日历标识、标题、时间和飞书日程 ID。请妥善保留该文件；丢失映射后，工具可能无法识别之前同步的日程。
+同步映射保存在 `~/Library/Application Support/AppleToFeishuManualSync/mappings.json`，其中包含来源日历标识、标题、时间和飞书日程 ID。同目录的 imports.json 保存反向映射。请妥善保留这两个文件；丢失映射后，工具可能无法识别之前同步的日程。
 
 飞书凭据由本机 `lark-cli` 管理。仓库仅包含源码、应用元数据、构建脚本和文档，不包含授权二维码、访问令牌、个人日程、同步映射或预编译应用。
 
@@ -74,6 +74,7 @@ APPLE_FEISHU_BUILD_DIR="${TMPDIR:-/tmp}/apple-feishu-build" ./scripts/build.sh
 Sources/AppleToFeishuSync.swift   应用界面、EventKit 读取、同步与状态保存
 Sources/FeishuCLI.swift           CLI 调用、授权流程、同步断点与继续处理
 Tests/                           授权及断点继续处理测试（不访问真实日历）
+Sources/SyncLogic.swift          标识匹配、飞书日程读取与导入过滤
 Sources/FeishuEventTime.swift     飞书日程时间与时区转换
 Resources/                        应用图标、应用标识与日历权限说明
 scripts/build.sh                 编译与本地临时签名

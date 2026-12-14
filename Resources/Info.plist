@@ -9,11 +9,11 @@
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleName</key><string>Apple日历同步到飞书</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.1.1</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>1.2.0</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSCalendarsFullAccessUsageDescription</key><string>用于读取你选择的 Apple 日历日程，并在确认后同步到飞书主日历。</string>
-<key>NSCalendarsUsageDescription</key><string>用于读取你选择的 Apple 日历日程，并在确认后同步到飞书主日历。</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>用于读取选定日历，并按你确认的方向在 Apple 日历和飞书之间同步日程。</string>
+<key>NSCalendarsUsageDescription</key><string>用于读取选定日历，并按你确认的方向在 Apple 日历和飞书之间同步日程。</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
